@@ -1,6 +1,9 @@
 # Caddy etcd Enhancement with Shard Routing
 
-**Status:** Proposed implementation plan — routing and ownership contracts are **FROZEN**; deployment sizes are configurable  
+**Status:** **LOCKED architecture and ownership contract**; implementation and acceptance remain pending; deployment sizes are configurable
+
+**Architecture decisions locked:** 2026-12-23
+
 **Repository audited:** `TrueParser/trueops-appsec`  
 **Branch audited:** `main`  
 **Original source audit HEAD (not re-audited for this revision):** `f2325571a0cc433274b7e37bf208ba146f67d7c5` (`feat(caddy): add durable dynamic upstream pools`)  
@@ -8,6 +11,12 @@
 **Companion proposal:** `wiresocket-trueops-sharding-proposal.md`
 
 The Caddy distribution remains a standalone, reviewed binary. It does not import TrueOps application packages, call a routing microservice, or become a second WireSocket control plane.
+
+The locked design uses one routing-prefix watch per active registry runtime,
+one atomically published immutable routing snapshot, native request draining,
+and last-known-good recovery backed by independent TrueOps authorization.
+It requires no edge acknowledgement mechanism, additional coordination service
+or mandatory certificate pre-issuance.
 
 ---
 
@@ -71,6 +80,19 @@ The HTTP configuration should contain one generic WireSocket edge handler chain.
 - authorized registry changes (automatic Account migration is deferred).
 
 The custom module watches etcd and atomically updates its RAM snapshot.
+
+Registry routing is configuration-based opt-in in the same distribution binary.
+When the registry app and its route handlers are absent, ordinary Caddy routes
+continue using their configured static backends or existing upstream pools;
+there is no routing-registry client, watch or snapshot to initialize. Compiling
+the module into the binary does not activate it, and no separate CLI flag or
+router-specific binary is required. Independently configured etcd certificate
+storage remains a separate configuration choice.
+
+Explicit ordinary routes may coexist with registry routes. A request assigned
+to a registry route must never fall through to an ordinary/default backend
+because its tenant is unknown, the initial snapshot is unavailable or the
+owning shard has no eligible member. Registry failure never changes routing mode.
 
 ## 1.4 No standalone router process
 
@@ -153,6 +175,21 @@ Do not issue etcd `Get` on each HTTP request.
 
 The first request after a registry commit may reach a Caddy whose watcher has not yet applied that revision. That is an accepted consequence of a RAM hot path. Activation/retirement and drain semantics must make this safe; automatic Account migration is deferred. If per-request global linearizability were required, it would require a distributed read on the hot path and is explicitly not this design.
 
+Registration does not wait for acknowledgements from Caddy instances. The owning
+shard reserves Account placement and commits application registration, then
+publishes related active Account and exact-host records atomically through a
+native etcd transaction with the required ownership/CAS checks. Reuse TrueOps'
+existing operation recovery mechanism to reconcile MySQL/etcd failures and
+uncertain publication; do not assume a transaction spans both systems or add a
+new coordinator. Caddy only consumes these records.
+
+Each active registry runtime applies the native watch independently. Brief
+propagation delay is accepted: a not-yet-visible host is rejected and an
+unresolved placement/signup route is unavailable, without a foreground etcd
+lookup or shard guess. There is no fixed watch-delivery deadline. Application
+clients may retry according to the existing operation semantics; Caddy must not
+replay uncertain registration side effects.
+
 ## 1.9 Preserve original Host and native authorization boundary
 
 Caddy must forward the original request Host unchanged to the selected WireSocket backend.
@@ -171,6 +208,14 @@ resource ownership
 
 The edge decides only the backend.
 
+Before publishing tenant suspension, termination or domain retirement to etcd,
+TrueOps must enforce the new lifecycle/ownership state on every backend member
+that can still serve the affected hostname, including draining members. A stale
+Caddy snapshot must not let that backend authorize a disallowed operation.
+Never reassign a hostname to another tenant while a previous backend can still
+serve it under its former ownership. Caddy remains a router, not the tenant
+authorization authority; no Caddy acknowledgement protocol is required.
+
 ## 1.10 No request-path distributed storage
 
 Normal HTTP requests and TLS handshakes after certificate load must not query etcd for routing.
@@ -181,6 +226,13 @@ The runtime state must be preloaded/cached:
 - certificates in Caddy/CertMagic's normal in-process certificate cache;
 - etcd used for synchronization/persistence/watch, not every request.
 
+Use ordinary immutable Go data structures in RAM; an OS memory-mapped file is
+not required. TLS permission checks use the RAM registry. Retain native Caddy
+on-demand TLS: certificate cache misses, issuance and renewal may perform their
+normal storage/ACME I/O. Pre-issuing every tenant certificate is not required.
+The zero-etcd-lookup requirement concerns routing and registry permission
+decisions, not eliminating certificate operations, proxy transport or AppSec I/O.
+
 ## 1.11 Failure behavior
 
 - No valid initial routing snapshot: Caddy edge configuration does not become ready.
@@ -189,6 +241,11 @@ The runtime state must be preloaded/cached:
 - Known Account but no live shard member: 503; never fail over to another shard.
 - Temporary watch failure after a valid snapshot: continue last-known-good routes while surfacing degraded registry freshness.
 - Compacted watch revision: resnapshot linearly and resume.
+- Invalid registry revision after a valid snapshot: retain the last valid
+  published snapshot, report degradation and recover after authoritative data
+  is corrected; never partially publish invalid state or claim freshness.
+- Persistent unchanged invalid state: await corrective changes or use bounded,
+  backoff-controlled recovery attempts; never endlessly resnapshot the same data.
 - Cert storage unavailable during issuance/renewal: fail according to CertMagic/Caddy semantics; never issue independently with local-only storage.
 - Registry data must never be silently regenerated from DNS.
 
@@ -278,6 +335,11 @@ These are WireSocket private backend addresses, not public domain names. The opt
 
 Member keys must disappear with their etcd leases when a WireSocket process stops renewing.
 
+Only application-ready shard members may register as eligible backends. A
+running process or live lease alone is not proof of application readiness.
+TrueOps owns readiness publication/withdrawal and independent authorization;
+Caddy consumes membership without becoming a readiness coordinator.
+
 ## 2.4 Required temporary signup route
 
 The fixed public signup surface exists before an Account placement is available.
@@ -291,6 +353,10 @@ The companion TrueOps proposal's route-ID design is required for hosted sharding
 This state is TTL-bound and used only to return the verification flow to the shard that owns its local pending signup record.
 
 It is routing metadata, not authentication.
+
+The owning shard must independently reject unknown or expired route IDs,
+including requests forwarded by an edge retaining an older snapshot. A stale
+edge must never cause a follow-up to be assigned to a different shard.
 
 ## 2.5 Caddy RAM projection
 
@@ -313,9 +379,18 @@ system:
   designated Host shard ID
 ```
 
-Publish a new snapshot only after a complete etcd revision has been applied.
+Maintain one currently published immutable snapshot per active registry runtime.
+Publish a replacement atomically only after a complete etcd revision has been
+applied and the resulting state validated. Requests already admitted may retain
+older immutable snapshot/backend generations until their downstream work ends;
+one published snapshot does not mean only one generation may exist in memory.
 
 Do not mutate maps being read by requests. Prefer immutable state plus `atomic.Pointer`/equivalent read path over a mutex around every request.
+
+Parse and validate registry inputs during update processing. Start with the
+simplest correct snapshot representation; optimize copying, sharing and memory
+retention only after benchmarks show a need. Do not introduce another cache or
+custom memory-management framework in advance.
 
 ## 2.6 Startup/watch algorithm
 
@@ -331,6 +406,14 @@ Required sequence:
 7. apply complete watch revisions in order
 ```
 
+Use one routing-prefix watch per active registry runtime, shared by that
+runtime's routing and TLS-permission consumers. Do not create one watcher per
+tenant, host or handler. Native graceful reload may temporarily overlap old and
+new runtimes; each must release its owned watcher/client according to Caddy's
+lifecycle without prematurely releasing state used by admitted requests.
+Independent certificate-storage/lock watches are outside this routing-watch
+count. No custom process-global watcher or new coordination protocol is required.
+
 On watch disconnect:
 
 ```text
@@ -345,6 +428,13 @@ restart watch
 ```
 
 Do not start from an unversioned "current" watch after a snapshot; that can lose updates between snapshot and watch establishment.
+
+An invalid revision never advances the published snapshot's revision. Keep
+observed/recovery progress distinct from the last validated published revision;
+watch connectivity alone does not establish freshness. Reconnect/recovery must
+retain or reconstruct all state needed for a complete valid candidate, rather
+than skipping invalid events and declaring later state current. Apply the
+persistent-invalid-data policy in §3.22.
 
 ## 2.7 Canonical hostname resolution
 
@@ -632,6 +722,10 @@ The exact public module IDs should be frozen during implementation review.
 
 Do not add an additional listener or router process.
 
+These modules activate only through explicit Caddy configuration. Ordinary
+routes retain native behavior when they are absent; a handler referencing a
+missing registry app is a configuration error, not permission to use a fallback.
+
 ## 3.8 Router provisioning
 
 At provision/start:
@@ -644,6 +738,9 @@ At provision/start:
 6. only then mark the registry app usable by request handlers.
 
 Malformed authoritative registry state is an operational error. Do not silently route around it.
+Without a valid initial snapshot, the configured registry route stays unready.
+After startup, follow §3.22 rather than discarding a last valid snapshot or
+silently publishing an invalid replacement.
 
 ## 3.9 Router request path
 
@@ -778,7 +875,8 @@ exact active tenant host exists in current RAM snapshot or exact reserved provid
   no  → deny
 ```
 
-Do not perform an etcd read during the TLS handshake.
+Do not perform an etcd read for this TLS permission decision. Native certificate
+loading/issuance remains governed by Caddy/CertMagic, as specified in §1.10.
 
 Do not permit:
 
@@ -934,18 +1032,41 @@ unready
 - `unready`: no complete initial snapshot; do not route.
 - `ready`: watch current and healthy.
 - `degraded`: valid last-known-good snapshot exists but watch is disconnected/recovering.
+- A connected watch with invalid/unvalidated authoritative changes also leaves
+  the registry degraded; never report the retained snapshot as current.
 
 Do not discard the last valid snapshot merely because one watch RPC disconnects.
 
 Do not continue indefinitely without visibility. Expose bounded diagnostic status through the existing Caddy Admin listener/logging, not another public port.
+
+For malformed authoritative updates:
+
+- Validate the complete candidate revision before atomic publication; never
+  publish only its valid records or apply a partial revision to reader maps.
+- Retain the last valid snapshot and its actual revision while reporting
+  degradation, the invalid observed revision and a bounded, secret-free reason.
+- A fresh snapshot containing the same invalid data does not repair it. Avoid
+  tight retry/resnapshot loops: await authoritative correction or retry with
+  bounded backoff. Revalidate a complete candidate before recovery publication.
+- Report `ready` only after validation and revision-correct recovery establish
+  the new published state; reconnection alone does not clear degradation.
+- If no valid snapshot exists, remain unready and never fall back to another
+  shard or an ordinary configured backend for registry-scoped requests.
+
+Last-known-good routing relies on TrueOps enforcing tenant lifecycle and domain
+ownership independently on every member that can serve the old route (§1.9).
+It does not authorize hostname reassignment while the previous backend can
+still serve that hostname, or acceptance of expired signup routes (§2.4).
 
 ## 3.23 Monitoring
 
 At minimum expose/log bounded edge state:
 
 ```text
-registry revision
+published validated registry revision
+observed/recovery revision, separately identified
 watch connected/degraded
+last successful registry validation and bounded invalid-state reason
 number of active accounts
 number of active exact hosts
 number of shards
@@ -995,6 +1116,9 @@ The edge-to-shard transport must use authorized private connectivity and verifie
 
 `modules/shardrouter`:
 
+- absent registry configuration preserves static/pool routes without creating
+  a routing client/watch; independently configured storage remains independent;
+- registry-scoped failures never select an ordinary/default backend;
 - exact canonical host mapping;
 - multi-Organization under same Account;
 - same Organization slug under different Accounts remains distinct by full FQDN;
@@ -1005,7 +1129,13 @@ The edge-to-shard transport must use authorized private connectivity and verifie
 - multiple members;
 - immutable snapshot swap;
 - watcher revision ordering;
-- compaction resnapshot.
+- compaction resnapshot;
+- invalid complete revisions leave the published snapshot/revision unchanged
+  and report degraded even while the watch is connected;
+- persistent unchanged invalid data causes no tight resnapshot/retry loop;
+- corrected authoritative data recovers through a complete valid publication;
+- no valid initial snapshot leaves the registry unready;
+- old snapshot generations remain alive through admitted request completion.
 
 ### Integration tests
 
@@ -1015,13 +1145,23 @@ Prove:
 
 - Caddy starts from a linearizable snapshot;
 - update reaches router without `/load` or process restart;
+- Account/host publication uses one native etcd transaction and requires no
+  Caddy acknowledgement; delayed propagation never triggers a request-path Get;
 - new shard member appears/disappears by lease;
+- only application-ready members are advertised;
 - authorized registry change affects new requests; automatic Account migration is not an acceptance prerequisite;
 - held request survives route update;
 - original Host is preserved;
 - multiple Caddy instances share CertMagic storage in a separately exercised multi-instance test; single-instance production launch also passes;
 - one lock prevents duplicate concurrent certificate operation;
-- storage survives Caddy process restart.
+- storage survives Caddy process restart;
+- graceful reload permits runtime overlap and cleans up each routing watcher
+  without disrupting admitted work or certificate-storage watches;
+- TrueOps recovery reconciles failed/uncertain MySQL-to-etcd registration using
+  its existing operation owner, without duplicate placement or cross-shard retry;
+- suspension/termination is enforced on all serving/draining backend members
+  before registry publication, and hostname reassignment cannot expose old ownership;
+- the owning shard rejects expired signup routes despite stale edge snapshots.
 
 ### Bunny acceptance
 
@@ -1061,11 +1201,16 @@ Measure:
 - allocated bytes/request;
 - p50/p95/p99;
 - throughput;
-- contention under concurrent requests.
+- contention under concurrent requests;
+- registry update/publication latency, allocation rate and retained memory
+  across representative tenant counts and update bursts, including old snapshots
+  held by active requests and recovery after they complete.
 
 There must be **zero etcd network operations per ordinary routed request**.
 
 Do not add caches on top of the already in-memory snapshot unless measurement proves a need.
+No mmap representation, structural-sharing framework or other memory optimization
+is required before these measurements establish its benefit.
 
 ## 3.27 Release pipeline
 
@@ -1118,7 +1263,7 @@ go.mod
 go.sum
 README.md
 guides/product-invariants.md
-guides/PERFORMANCE-REQUIREMENT.md
+guides/performance-requirement.md
 .github/workflows/release.yml
 tests/...
 ```
@@ -1129,6 +1274,8 @@ Keep each file cohesive and within the repository's existing line-count limit.
 
 The Caddy binary is not complete until all are true:
 
+- [ ] registry activation is configuration-based opt-in; ordinary static/pool
+  routes work without a routing watcher, and registry failures never fall back.
 - [ ] `dns.providers.bunny` is compiled and pinned.
 - [ ] etcd CertMagic storage implements the exact pinned storage contract.
 - [ ] all configured Caddy instances use one shared certificate store; test single-instance and multi-instance operation without fixed node-count requirements.
@@ -1137,6 +1284,16 @@ The Caddy binary is not complete until all are true:
 - [ ] router takes revision-correct snapshot + watch.
 - [ ] watch reconnect resumes from the last revision.
 - [ ] compaction triggers safe resnapshot.
+- [ ] each active registry runtime owns one routing-prefix watch; graceful
+  reload overlap and independent certificate watches are supported.
+- [ ] one immutable snapshot is atomically published; admitted requests retain
+  older generations until completion.
+- [ ] invalid revisions never partially publish or claim freshness; persistent
+  unchanged invalid data causes no tight resnapshot loop and correction recovers safely.
+- [ ] registration publishes active Account/host bindings atomically with no
+  Caddy acknowledgements and uses existing TrueOps operation recovery.
+- [ ] backend lifecycle/domain enforcement remains authoritative during stale
+  routing; reassignment waits until old backends cannot serve the hostname.
 - [ ] ordinary request performs no etcd RPC.
 - [ ] complete `org.account.app.wiresocket.com` must be registered.
 - [ ] Account placement selects the shard.
