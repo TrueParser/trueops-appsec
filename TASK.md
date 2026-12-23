@@ -322,3 +322,14 @@ created to work around that.
 - [x] Coverage: Add missing focused concurrency, malformed-control, restart/reload, uncertain-delivery and cleanup proof. Verify errors preserve serving state and requests retain their admitted generation; keep native fixtures outside production archives.
 - [x] Documentation and packaging: Replace prototype-only guidance/tool names with the supported production contract; use the existing manifest/checksum/license and native CI owners without publishing, tagging, committing or merging.
 - [ ] Verification and completion: Run focused diagnostics/tests, the final Windows suite/vet/build and exact-candidate Ubuntu three-VPS acceptance. Remove owned temporary artifacts/processes/access, report unexecuted target gates honestly and prepare the reviewed source for maintainer tagging/publication.
+
+## 6. Security audit and missing edge cases
+
+- [x] Audit the current bundled modules, dependency advisories and stable Caddy
+  update options; distinguish confirmed findings from configuration assumptions.
+- [x] Add missing focused regressions in `modules/appsec/` and
+  `modules/upstreampool/` for metadata ownership, body/trailer preservation,
+  failed-request resource ownership and revision exhaustion.
+- [x] Verify focused tests, the full Windows suite, vet and build; report scan
+  limitations and required dependency updates without publishing or upgrading.
+- [x] Slice complete.
